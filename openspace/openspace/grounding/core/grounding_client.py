@@ -330,8 +330,15 @@ class GroundingClient:
             self._logger.info("Session closed: %s", name)
 
     async def close_all_sessions(self) -> None:
-        for sid in list(self._sessions.keys()):
-            await self.close_session(sid)
+        try:
+            for sid in list(self._sessions.keys()):
+                await self.close_session(sid)
+        finally:
+            # MCP discovery may open sessions directly on the provider, before
+            # any tool invocation registers them on the grounding client.
+            provider = self._registry.list().get(BackendType.MCP)
+            if provider is not None:
+                await provider.close_all_sessions()
             
     async def ensure_session(self, backend: BackendType, server: str | None = None) -> str:
         sid = backend.value if server is None else f"{backend.value}-{server}"

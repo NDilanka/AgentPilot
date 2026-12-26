@@ -181,7 +181,7 @@ class SkillRanker:
     @staticmethod
     def _tokenize(text: str) -> List[str]:
         """Tokenize text for BM25."""
-        tokens = re.split(r"[^\w]+", text.lower())
+        tokens = re.split(r"[\W_]+", text.lower())
         return [t for t in tokens if t]
 
     def _bm25_rank(
@@ -209,7 +209,7 @@ class SkillRanker:
 
         query_tokens = self._tokenize(query)
 
-        if BM25Okapi and corpus_tokens:
+        if BM25Okapi and any(corpus_tokens):
             bm25 = BM25Okapi(corpus_tokens)
             scores = bm25.get_scores(query_tokens)
             for c, s in zip(candidates, scores):
@@ -380,6 +380,7 @@ class SkillRanker:
                 pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception as e:
             logger.warning(f"Failed to save skill embedding cache: {e}")
+
 
 def _cosine_similarity(a: List[float], b: List[float]) -> float:
     """Compute cosine similarity between two vectors."""

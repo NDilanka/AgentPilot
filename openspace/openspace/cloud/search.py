@@ -1,9 +1,9 @@
 """Hybrid skill search engine (BM25 + embedding + lexical boost).
 
 Implements the search pipeline:
-  Phase 1: BM25 rough-rank over all candidates
-  Phase 2: Vector scoring (embedding cosine similarity)
-  Phase 3: Hybrid score = vector_score + lexical_boost
+  Phase 1: Normalized BM25 scores over all candidates
+  Phase 2: Vector / server / BM25 ranking signal
+  Phase 3: Hybrid score = ranking_signal + lexical_boost
   Phase 4: Deduplication + limit
 
 Used by MCP ``search_skills`` and other search interfaces.
@@ -30,40 +30,60 @@ def _is_safe(flags: list[str]) -> bool:
     from openspace.skill_engine.skill_utils import is_skill_safe
     return is_skill_safe(flags)
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
+
+_WORD_RE = re.compile(r"[^\W_]+")
 
 
 def _tokenize(value: str) -> list[str]:
     return _WORD_RE.findall(value.lower()) if value else []
 
 
+def _field_lexical_boost(
+    query_tokens: list[str],
+    field_tokens: list[str],
+    *,
+    exact_weight: float,
+    prefix_weight: float,
+) -> float:
+    """Score a single metadata field (slug or name) against query tokens."""
+    if not query_tokens or not field_tokens:
+        return 0.0
+
+    unique_query = list(dict.fromkeys(query_tokens))
+    field_set = set(field_tokens)
+
+    if all(qt in field_set for qt in unique_query):
+        return exact_weight
+    if all(any(ct.startswith(qt) for ct in field_set) for qt in unique_query):
+        return prefix_weight
+
+    # Multi-token partial match: Dice/F1 overlap rewards skills whose entire
+    # slug/name appears in the query (e.g. "docx" in "docx document") more than
+    # multi-word names sharing only one generic token, while staying below the
+    # all-token exact and prefix boosts.
+    matched = len(field_set.intersection(unique_query))
+    if matched > 0:
+        dice = (2.0 * matched) / (len(unique_query) + len(field_set))
+        return 0.5 * exact_weight * dice
+
+    return 0.0
+
+
 def _lexical_boost(query_tokens: list[str], name: str, slug: str) -> float:
-    """Compute lexical boost score based on exact/prefix token matching."""
+    """Compute lexical boost score based on exact, prefix, and partial token matching."""
     slug_tokens = _tokenize(slug)
     name_tokens = _tokenize(name)
-    boost = 0.0
-
-    # Slug exact / prefix
-    if slug_tokens and all(
-        any(ct == qt for ct in slug_tokens) for qt in query_tokens
-    ):
-        boost += 1.4
-    elif slug_tokens and all(
-        any(ct.startswith(qt) for ct in slug_tokens) for qt in query_tokens
-    ):
-        boost += 0.8
-
-    # Name exact / prefix
-    if name_tokens and all(
-        any(ct == qt for ct in name_tokens) for qt in query_tokens
-    ):
-        boost += 1.1
-    elif name_tokens and all(
-        any(ct.startswith(qt) for ct in name_tokens) for qt in query_tokens
-    ):
-        boost += 0.6
-
-    return boost
+    return _field_lexical_boost(
+        query_tokens,
+        slug_tokens,
+        exact_weight=1.4,
+        prefix_weight=0.8,
+    ) + _field_lexical_boost(
+        query_tokens,
+        name_tokens,
+        exact_weight=1.1,
+        prefix_weight=0.6,
+    )
 
 
 class SkillSearchEngine:
@@ -105,18 +125,16 @@ class SkillSearchEngine:
             Sorted list of result dicts (highest score first).
         """
         q = query.strip()
-        if not q or not candidates:
+        if not q or not candidates or limit <= 0:
             return []
 
         query_tokens = _tokenize(q)
         if not query_tokens:
             return []
 
-        # Phase 1: BM25 rough-rank
-        filtered = self._bm25_phase(q, candidates, limit)
+        ranked = self._bm25_phase(q, candidates)
 
-        # Phase 2+3: Vector + lexical scoring
-        scored = self._score_phase(filtered, query_tokens, query_embedding)
+        scored = self._score_phase(ranked, query_tokens, query_embedding)
 
         # Phase 4: Deduplicate and limit
         return self._dedup_and_limit(scored, limit)
@@ -125,33 +143,57 @@ class SkillSearchEngine:
         self,
         query: str,
         candidates: List[Dict[str, Any]],
-        limit: int,
     ) -> List[Dict[str, Any]]:
-        """BM25 rough-rank to keep top candidates for embedding stage."""
+        """Attach normalized BM25 scores without modifying caller-owned metadata."""
         from openspace.skill_engine.skill_ranker import SkillRanker, SkillCandidate
 
-        ranker = SkillRanker(enable_cache=True)
-        bm25_candidates = [
-            SkillCandidate(
-                skill_id=c.get("skill_id", ""),
-                name=c.get("name", ""),
-                description=(
-                    f"{c.get('description', '')}\n"
-                    f"{c.get('category', '')}\n"
-                    f"{c.get('local_category_path', '')}"
-                ),
-                body="",
-                metadata=c,
+        ranker = SkillRanker(enable_cache=False)
+        bm25_candidates: List[SkillCandidate] = []
+        for c in candidates:
+            slug = c.get("skill_id", "").split("__")[0].replace(":", "-")
+            tags = c.get("tags")
+            tags_text = (
+                " ".join(str(t) for t in tags if isinstance(t, str))
+                if isinstance(tags, list)
+                else ""
             )
-            for c in candidates
+            display_name = c.get("_display_name") or ""
+            bm25_candidates.append(
+                SkillCandidate(
+                    skill_id=c.get("skill_id", ""),
+                    name=f"{c.get('name', '')} {display_name}".strip(),
+                    description=(
+                        f"{slug}\n"
+                        f"{c.get('description', '')}\n"
+                        f"{c.get('category', '')}\n"
+                        f"{c.get('local_category_path', '')}\n"
+                        f"{tags_text}"
+                    ),
+                    body="",
+                    metadata=c,
+                )
+            )
+
+        # Embeddings and cloud ranks are already available. Applying a cutoff
+        # here would drop semantic matches and let registry order break ties
+        # before exact skill names and prefixes have a chance to score.
+        ranked = ranker.bm25_only(query, bm25_candidates, top_k=len(candidates))
+
+        max_raw = max((sc.bm25_score for sc in ranked), default=0.0)
+        if max_raw <= 0.0:
+            # BM25Okapi can give non-positive scores even for exact matches
+            # in small corpora. Recover their token overlap.
+            q_set = set(_tokenize(query))
+            if q_set:
+                for sc in ranked:
+                    doc_tokens = set(_tokenize(f"{sc.name} {sc.description}"))
+                    sc.bm25_score = len(q_set.intersection(doc_tokens)) / len(q_set)
+
+        scale = max(1.0, max_raw)
+        return [
+            {**sc.metadata, "_bm25_score": max(0.0, sc.bm25_score) / scale}
+            for sc in ranked
         ]
-        ranked = ranker.bm25_only(query, bm25_candidates, top_k=min(limit * 3, len(candidates)))
-
-        ranked_ids = {sc.skill_id for sc in ranked}
-        filtered = [c for c in candidates if c.get("skill_id") in ranked_ids]
-
-        # If BM25 found nothing, fall back to all candidates
-        return filtered if filtered else candidates
 
     def _score_phase(
         self,
@@ -159,33 +201,46 @@ class SkillSearchEngine:
         query_tokens: list[str],
         query_embedding: Optional[List[float]],
     ) -> List[Dict[str, Any]]:
-        """Compute hybrid score = vector_score + lexical_boost."""
+        """Compute hybrid score from vector/server/BM25 signal + lexical boost."""
         from openspace.cloud.embedding import cosine_similarity
 
         scored = []
         for candidate in candidates:
             candidate_name = candidate.get("name", "")
+            display_name = candidate.get("_display_name") or candidate_name
             candidate_slug = candidate.get("skill_id", candidate_name).split("__")[0].replace(":", "-")
 
-            # Vector score. If client-side query embeddings are unavailable,
-            # reuse the server-side cloud rank so cloud results keep semantic signal.
+            # Primary ranking signal: client-side embedding similarity when
+            # available, else server-side cloud rank, else normalized BM25 score.
             vector_score: Optional[float] = None
-            ranking_signal_score = 0.0
+            bm25_score = float(candidate.get("_bm25_score") or 0.0)
+            has_server_rank = isinstance(candidate.get("_search_rank"), (int, float))
             if query_embedding:
                 candidate_embedding = candidate.get("_embedding")
                 if candidate_embedding and isinstance(candidate_embedding, list):
                     vector_score = cosine_similarity(query_embedding, candidate_embedding)
-                    ranking_signal_score = vector_score
-            elif isinstance(candidate.get("_search_rank"), (int, float)):
+
+            if vector_score is not None:
+                ranking_signal_score = vector_score
+            elif has_server_rank:
                 ranking_signal_score = float(candidate["_search_rank"])
+            else:
+                ranking_signal_score = bm25_score
 
             # Lexical boost
             lexical_boost = _lexical_boost(query_tokens, candidate_name, candidate_slug)
+            if display_name != candidate_name:
+                lexical_boost = max(
+                    lexical_boost,
+                    _lexical_boost(query_tokens, display_name, candidate_slug),
+                )
             category_slug = str(candidate.get("local_category_path") or "").replace("/", "-")
             if category_slug:
                 lexical_boost += 0.35 * _lexical_boost(query_tokens, "", category_slug)
 
             final_score = ranking_signal_score + lexical_boost
+            if vector_score is None and not has_server_rank and final_score <= 0.0:
+                continue
 
             result_entry: Dict[str, Any] = {
                 "skill_id": candidate.get("skill_id", ""),
@@ -296,18 +351,20 @@ def build_local_candidates(
             logger.info(f"BLOCKED local skill {s.skill_id} — {flags}")
             continue
 
+        display_name = getattr(s, "display_name", "") or ""
         candidates.append({
             "skill_id": s.skill_id,
             "name": s.name,
             "description": s.description,
             "source": "openspace-local",
-                "path": str(s.path),
-                "is_local": True,
-                "category": local_category,
-                "local_category_path": local_category_path,
-                "safety_flags": flags if flags else None,
-                "_embedding_text": embedding_text,
-            })
+            "path": str(s.path),
+            "is_local": True,
+            "category": local_category,
+            "local_category_path": local_category_path,
+            "safety_flags": flags if flags else None,
+            "_display_name": display_name if display_name and display_name != s.name else None,
+            "_embedding_text": embedding_text,
+        })
     if classification_store is not None:
         classification_store.close()
 
@@ -459,7 +516,7 @@ def build_cloud_results(
 
 async def hybrid_search_skills(
     query: str,
-    local_skills: list = None,
+    local_skills: Optional[list] = None,
     store: Any = None,
     source: str = "all",
     limit: int = 20,

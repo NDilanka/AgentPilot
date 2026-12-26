@@ -9,8 +9,11 @@ except ImportError:
     E2BSandbox = None
     E2B_AVAILABLE = False
 
+from .boxd_sandbox import BoxdSandbox
+
 __all__ = [
     "BaseSandbox",
+    "BoxdSandbox",
     "SandboxManager",
     "SecurityPolicyManager",
     "SecurityPolicy"

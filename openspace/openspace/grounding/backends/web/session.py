@@ -30,10 +30,12 @@ from openspace.tools.web_search_tool import (
     BraveSearchProvider,
     ContextDevSearchProvider,
     DuckDuckGoHTMLSearchProvider,
+    FirecrawlSearchProvider,
     KeenableSearchProvider,
     MAX_SEARCH_USES,
     SerpAPISearchProvider,
     TavilySearchProvider,
+    TinyFishSearchProvider,
     WebSearchProvider,
     WebSearchTool,
 )
@@ -277,6 +279,10 @@ def _build_search_provider(
         return KeenableSearchProvider(max_results=max_results)
     if normalized == ContextDevSearchProvider.name:
         return ContextDevSearchProvider(max_results=max_results)
+    if normalized == "tinyfish":
+        return TinyFishSearchProvider(max_results=max_results)
+    if normalized == "firecrawl":
+        return FirecrawlSearchProvider(max_results=max_results)
     if normalized in {"serpapi", "serp"}:
         return SerpAPISearchProvider(max_results=max_results)
     if normalized in {"duckduckgo", "ddg"}:

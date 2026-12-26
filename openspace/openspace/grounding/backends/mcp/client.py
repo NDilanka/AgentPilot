@@ -38,7 +38,7 @@ class MCPClient:
         self,
         config: str | dict[str, Any] | None = None,
         sandbox: bool = False,
-        sandbox_options: SandboxOptions | None = None,
+        sandbox_options: SandboxOptions | dict[str, Any] | None = None,
         timeout: float = 30.0,
         sse_read_timeout: float = 300.0,
         max_retries: int = 3,
@@ -76,6 +76,7 @@ class MCPClient:
         self.tool_call_max_retries = tool_call_max_retries
         self.tool_call_retry_delay = tool_call_retry_delay
         self.sessions: dict[str, MCPSession] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
         self.active_sessions: list[str] = []
 
         # Load configuration if provided
@@ -204,7 +205,12 @@ class MCPClient:
             ValueError: If the specified server doesn't exist.
             Exception: If session creation fails after all retries.
         """
-        # Check if session already exists
+        # Concurrent tool discovery and invocation must share one machine.
+        lock = self._session_locks.setdefault(server_name, asyncio.Lock())
+        async with lock:
+            return await self._create_session(server_name, auto_initialize)
+
+    async def _create_session(self, server_name: str, auto_initialize: bool) -> MCPSession:
         if server_name in self.sessions:
             logger.debug(f"Session for server '{server_name}' already exists, returning existing session")
             return self.sessions[server_name]
@@ -250,7 +256,16 @@ class MCPClient:
                 
                 # Initialize if requested
                 if auto_initialize:
-                    await session.initialize()
+                    try:
+                        await session.initialize()
+                    except BaseException:
+                        # Failed handshakes have no entry in self.sessions yet.
+                        # Release the connector before retrying or propagating cancellation.
+                        try:
+                            await session.disconnect()
+                        except Exception as cleanup_error:
+                            logger.warning("MCP cleanup failed for %s (%s)", server_name, type(cleanup_error).__name__)
+                        raise
                     logger.debug(f"Initialized session for server '{server_name}'")
                 
                 # Store session

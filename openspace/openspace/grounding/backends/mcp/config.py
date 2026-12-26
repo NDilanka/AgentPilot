@@ -7,6 +7,7 @@ This module provides functionality to load MCP configuration from JSON files.
 from typing import Any, Optional
 
 from openspace.grounding.core.types import SandboxOptions
+from openspace.grounding.core.security import BoxdSandbox, E2BSandbox
 from openspace.config.utils import get_config_value
 from .transport.connectors import (
     MCPBaseConnector,
@@ -18,19 +19,14 @@ from .transport.connectors import (
 from .transport.connectors.utils import is_stdio_server
 from .installer import MCPInstallerManager
 
-# Import E2BSandbox
-try:
-    from openspace.grounding.core.security import E2BSandbox
-    E2B_AVAILABLE = True
-except ImportError:
-    E2BSandbox = None
-    E2B_AVAILABLE = False
+SANDBOX_PROVIDERS = ("e2b", "boxd")
+
 
 async def create_connector_from_config(
     server_config: dict[str, Any],
     server_name: str = "unknown",
     sandbox: bool = False,
-    sandbox_options: SandboxOptions | None = None,
+    sandbox_options: SandboxOptions | dict[str, Any] | None = None,
     timeout: float = 30.0,
     sse_read_timeout: float = 300.0,
     installer: Optional[MCPInstallerManager] = None,
@@ -63,8 +59,9 @@ async def create_connector_from_config(
     original_command = get_config_value(server_config, "command")
     original_args = get_config_value(server_config, "args", [])
 
-    # Check and install dependencies if needed (only for stdio servers)
-    if is_stdio_server(server_config) and check_dependencies:
+    # Check and install dependencies if needed (only for local stdio servers;
+    # a sandboxed server fetches its packages inside the sandbox)
+    if is_stdio_server(server_config) and check_dependencies and not sandbox:
         # Use provided installer or get global instance
         if installer is None:
             from .installer import get_global_installer
@@ -83,23 +80,43 @@ async def create_connector_from_config(
 
     # Sandboxed connector
     elif is_stdio_server(server_config) and sandbox:
-        if not E2B_AVAILABLE:
-            raise ImportError(
-                "E2B sandbox support not available. Please install e2b-code-interpreter: "
-                "'pip install e2b-code-interpreter'"
+        _sandbox_options = (
+            sandbox_options.model_dump(exclude_none=True)
+            if isinstance(sandbox_options, SandboxOptions)
+            else dict(sandbox_options or {})
+        )
+        provider = _sandbox_options.get("provider") or "e2b"
+        if provider not in SANDBOX_PROVIDERS:
+            raise ValueError(
+                f"Unknown sandbox provider '{provider}'. "
+                f"Supported providers: {', '.join(SANDBOX_PROVIDERS)}"
             )
-        
-        # Create E2B sandbox instance
-        _sandbox_options = sandbox_options or {}
-        e2b_sandbox = E2BSandbox(_sandbox_options)
-        
+
+        if provider == "boxd":
+            from .transport.connectors.boxd import BoxdStdioConnector
+
+            _sandbox_options.setdefault("timeout", timeout)
+            return BoxdStdioConnector(
+                sandbox=BoxdSandbox(_sandbox_options),
+                command=original_command,
+                args=original_args,
+                env=get_config_value(server_config, "env", None),
+                timeout=_sandbox_options["timeout"],
+                read_timeout=_sandbox_options.get("sse_read_timeout", sse_read_timeout),
+                tool_call_max_retries=tool_call_max_retries,
+                tool_call_retry_delay=tool_call_retry_delay,
+            )
+
+        # E2B keeps its existing supergateway transport.
+        sandbox_instance = E2BSandbox(_sandbox_options)
+
         # Extract timeout values from sandbox_options or use defaults
         connector_timeout = _sandbox_options.get("timeout", timeout)
         connector_sse_timeout = _sandbox_options.get("sse_read_timeout", sse_read_timeout)
         
         # Create and return sandbox connector
         return SandboxConnector(
-            sandbox=e2b_sandbox,
+            sandbox=sandbox_instance,
             command=get_config_value(server_config, "command"),
             args=get_config_value(server_config, "args"),
             env=get_config_value(server_config, "env", None),
